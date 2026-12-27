@@ -1,0 +1,336 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TinyASR offline</title>
+<style>
+:root{--bg:#0f1317;--panel:#171d23;--ink:#e8edf1;--mute:#8d9aa6;--line:#29323b;--acc:#6cc4a1;--on:#08150f;--rec:#ff6f61;color-scheme:dark}
+:root[data-light]{--bg:#f3f5f6;--panel:#fff;--ink:#172027;--mute:#5d6b76;--line:#d5dce1;--acc:#14765a;--on:#fff;--rec:#c4382c;color-scheme:light}
+*{box-sizing:border-box}[hidden]{display:none!important}
+body{margin:0;height:100vh;background:var(--bg);color:var(--ink);font:14px/1.5 "Segoe UI",system-ui,sans-serif}
+main{max-width:900px;height:100%;margin:auto;padding:16px;display:flex;flex-direction:column;gap:12px}
+header,.bar,footer{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+h1{font-size:17px;font-weight:600;margin:0 auto 0 0}
+button,select{font:inherit;color:var(--ink);background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:8px 14px;min-width:0}
+button{cursor:pointer}button:hover:enabled{border-color:var(--acc)}button:disabled,select:disabled{opacity:.4;cursor:default}
+:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+select{flex:1 1 180px}
+#mic{background:var(--acc);border-color:var(--acc);color:var(--on);font-weight:600}
+#mic.on{background:var(--rec);border-color:var(--rec)}
+.track{height:3px;background:var(--line)}#level{height:100%;background:var(--acc);width:0}
+#out{flex:1;min-height:180px;overflow:auto;white-space:pre-wrap;background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:24px;font-size:19px;line-height:1.8}
+#out:empty::before{content:attr(data-empty);color:var(--mute);font-size:15px}
+body.drag #out{border:2px dashed var(--acc)}
+.tail,#status,#count,label{color:var(--mute)}#status{margin:0}
+.w{cursor:pointer;border-radius:3px}.w:hover{color:var(--acc)}.w.now{background:var(--acc);color:var(--on)}
+audio{width:100%;height:36px}#count{margin-right:auto}
+</style>
+<main>
+<header><h1>TinyASR offline</h1><button id="ui">Bahasa Indonesia</button><button id="theme" data-t="Theme|Tema">Theme</button></header>
+<div class="bar"><button id="mic" disabled>Start recording</button><button id="pick" disabled data-t="Open audio or video|Buka audio atau video">Open audio or video</button><input id="file" type="file" accept="audio/*,video/*" hidden><select autocomplete="off" id="model" aria-label="Model" disabled></select><select id="lang" aria-label="Language" disabled></select></div>
+<div class="track"><div id="level"></div></div>
+<p id="status" role="status">Loading engine…</p>
+<div id="out" dir="auto"></div>
+<audio id="player" controls hidden></audio>
+<footer><span id="count"></span>
+<label><input type="checkbox" id="wordt" checked> <span data-t="Word timing in TTML|Waktu per kata di TTML">Word timing in TTML</span></label>
+<button id="copy" data-t="Copy text|Salin teks">Copy text</button><button id="txt">TXT</button><button id="srt">SRT</button><button id="ttml">TTML</button><button id="lrc">LRC</button><button id="json">JSON</button><button id="clear" data-t="Clear|Hapus">Clear</button></footer>
+</main>
+<script>
+const $=id=>document.getElementById(id), status=t=>$("status").textContent=t;
+let ui="en",txLang="en",note="";
+const T=(en,id)=>ui=="id"?id:en;
+let worker,MODELS,NAMES,rec=null,words=[],open=[],tail=[],busy=true,waiting={};
+const get=async u=>{const r=await fetch(u);if(!r.ok)throw Error(u+": "+r.status);return r.arrayBuffer()};
+async function getModel(name){
+  let b;
+  try{b=await get("blob/"+name)}
+  catch(e){throw Error(`Cannot load model ${name} (${e.message}). Check that serve.py is still running and that no download manager or antivirus is blocking 127.0.0.1.`)}
+  const h=new Uint8Array(b,0,2);
+  if(h[0]==31&&h[1]==139){
+    const size=b.byteLength;
+    try{b=await new Response(new Blob([b]).stream().pipeThrough(new DecompressionStream("gzip"))).arrayBuffer();}
+    catch{throw Error(`${name}.gz is damaged or incomplete (${(size/1e6).toFixed(1)} MB on disk; speech models are about 30–40 MB). Download it again.`)}
+  }
+  return b;
+}
+const pick=async n=>{const b=await get(`web/${n}-relaxed.wasm`);return WebAssembly.validate(b)?b:get(`web/${n}.wasm`)};
+function lock(v){busy=v;queueMicrotask(render);for(const id of["model","lang","pick","mic"])$(id).disabled=v&&!(id=="mic"&&rec)}
+
+async function boot(){
+  // Reuse the engine workers and model list from the official demo page
+  const html=new TextDecoder().decode(await get("web/index.html")),page=new DOMParser().parseFromString(html,"text/html");
+  const src=id=>page.getElementById(id).textContent;
+  MODELS=Function("return "+html.match(/const MODELS = (\[[\s\S]*?\n\]);/)[1])();
+  NAMES=Function("return "+html.match(/const NAMES = (\{.*?\});/)[1])();
+  const have=await (await fetch("api/models")).json();
+  MODELS=MODELS.filter(m=>have.includes(m.file));
+  if(!MODELS.length)throw Error("No speech models found. Put *.tzf.gz files in the models folder.");
+  if(!have.includes("silero_vad.onnx"))throw Error("silero_vad.onnx.gz is missing from the models folder.");
+  MODELS.forEach((m,i)=>$("model").add(new Option(m.name,i)));
+  const id=MODELS.findIndex(m=>m.file=="id-ms.tzf");if(id>=0)$("model").value=id;
+  const hasLid=have.includes("tinylid.bin"),opt=new Option("","auto");
+  opt.dataset.t=hasLid?"Auto-detect language|Deteksi bahasa otomatis":"Auto-detect (needs tinylid.bin.gz)|Deteksi otomatis (perlu tinylid.bin.gz)";
+  opt.textContent=T(...opt.dataset.t.split("|"));opt.disabled=!hasLid;
+  $("model").add(opt,0);if(hasLid)$("model").value="auto";
+  speechOnly=Function("return "+html.match(/function speechOnly[\s\S]*?\n}/)[0])();
+  engine={threadsSrc:src("threads-src"),lidSrc:src("lid-src"),helper:src("helper-src")};
+  fillLangs();
+  const threads=crossOriginIsolated?Math.min(4,navigator.hardwareConcurrency||1):1;
+  const [wasm,vad,para,mt]=await Promise.all([pick("tinyasr"),getModel("silero_vad.onnx"),
+    have.includes("tinypar.tpar")?getModel("tinypar.tpar"):null,threads>1?pick("tinyasr-mt"):null]);
+  worker=new Worker(URL.createObjectURL(new Blob([src("threads-src"),src("worker-src")],{type:"text/javascript"})));
+  worker.onmessage=onMessage;
+  worker.postMessage({type:"init",wasm,vad,para,mt,threads,helper:src("helper-src")});
+}
+const auto=()=>$("model").value=="auto";
+function fillLangs(){
+  $("lang").hidden=auto();if(auto())return;
+  $("lang").replaceChildren(...MODELS[$("model").value].langs.map(l=>new Option((NAMES[l]||NAMES[l.split("-")[0]]||l)+(l.includes("-")?` (${l})`:""),l)));
+}
+$("model").onchange=fillLangs;
+
+// language detector (tinylid): its own worker, started on first use
+let speechOnly,engine,lid,lidSeq=0;const lidWait={};
+function startLid(){
+  return lid||=(async()=>{
+    const threads=crossOriginIsolated?Math.min(4,navigator.hardwareConcurrency||1):1;
+    const [wasm,model,mt]=await Promise.all([pick("tinyasr"),getModel("tinylid.bin"),threads>1?pick("tinyasr-mt"):null]);
+    const w=new Worker(URL.createObjectURL(new Blob([engine.threadsSrc,engine.lidSrc],{type:"text/javascript"})));
+    const langs=await new Promise((ok,fail)=>{
+      w.onerror=e=>fail(Error(e.message));
+      w.onmessage=({data:m})=>{if(m.type=="ready")ok(m.langs);else lidWait[m.id]?.(m.probs)};
+      w.postMessage({type:"init",wasm,model,mt,threads,helper:engine.helper});
+    });
+    return {w,langs};
+  })().catch(e=>{lid=null;throw e});
+}
+// most likely language among the installed models, or null
+async function detect(x){
+  const {w,langs}=await startLid(),id=++lidSeq;
+  const probs=await new Promise(ok=>{lidWait[id]=ok;w.postMessage({type:"predict",id,x},[x.buffer])});
+  delete lidWait[id];
+  let best=null;
+  probs?.forEach((p,i)=>{
+    const code={nn:"no-Nynorsk",kmr:"ku-Kurmanji",ckb:"ku-Sorani"}[langs[i]]||langs[i];
+    if(best&&p<=best.p)return;
+    for(const m of MODELS){
+      const lang=m.langs.find(l=>l==code)||m.langs.find(l=>l.split(/[-_]/)[0]==code);
+      if(lang){best={file:m.file,lang,p};break}
+    }
+  });
+  return best&&best.p>=.1?best:null;
+}
+const found=r=>T("Detected","Terdeteksi")+` ${NAMES[r.lang.split(/[-_]/)[0]]||r.lang} (${Math.round(r.p*100)}%)`;
+
+async function ready(c){
+  c||={file:MODELS[$("model").value].file,lang:$("lang").value};
+  if(!waiting[c.file]){
+    status(T("Loading model…","Memuat model…"));
+    const buf=await getModel(c.file);
+    await new Promise(done=>{waiting[c.file]=done;worker.postMessage({type:"model",file:c.file,buf},[buf])});
+    waiting[c.file]=true;
+  }
+  txLang=c.lang;
+  return {file:c.file,lang:c.lang};
+}
+function onMessage({data:m}){
+  if(m.type=="ready"){lock(false);status(T("Ready","Siap")+` · ${m.threads} thread`)}
+  else if(m.type=="loaded")waiting[m.file]();
+  else if(m.type=="events"){
+    for(const e of m.ev){
+      if(e.type=="commit"){words.push(...e.words);open=[];tail=[]}
+      else if(e.type=="replace"){words=e.words;open=[];tail=[]}
+      else if(e.type=="partial"){open=e.open;tail=e.tail}
+    }
+    render();
+  }else if(m.type=="progress")status(T("Transcribing…","Mentranskripsi…")+` ${Math.round(m.done*100)}%`);
+  else if(m.type=="filedone"){lock(false);status(note+T("Done","Selesai")+`, ${(1/m.rtf).toFixed(1)}× realtime. `+T("Click a word to play from it.","Klik kata untuk memutar."))}
+  else if(m.type=="stopped"){lock(false);status(T("Recording stopped.","Rekaman berhenti."))}
+  else if(m.type=="error"){lock(false);status("Error: "+m.text)}
+}
+const join=ws=>ws.reduce((s,w)=>s+(!s||w.join||/^\n/.test(w.text)||s.endsWith("\n")?"":" ")+w.text,"");
+function render(){
+  $("out").replaceChildren();
+  let prev="\n";
+  [...words,...open,...tail].forEach((w,i)=>{
+    if(!w.join&&!/\s$/.test(prev)&&!/^\n/.test(w.text))$("out").append(" ");
+    const s=document.createElement("span");s.textContent=prev=w.text;
+    s.className=i<words.length+open.length?"w":"tail";
+    s.onclick=()=>{const p=$("player");if(p.src){p.currentTime=w.start;p.play()}};
+    $("out").append(s);
+  });
+  $("out").scrollTop=$("out").scrollHeight;
+  const n=words.filter(w=>!/^\n/.test(w.text)).length;
+  $("count").textContent=n?n+T(" words"," kata"):"";
+  for(const id of["copy","txt","srt","ttml","lrc","json","clear"])$(id).disabled=!n||busy||!!rec;
+}
+function reset(){words=[];open=[];tail=[];render();$("player").hidden=true;$("player").removeAttribute("src")}
+
+async function transcribe(f){
+  if(!f||busy||rec)return;
+  lock(true);reset();
+  try{
+    status(T("Decoding audio…","Membaca audio…"));
+    const ctx=new OfflineAudioContext(1,1,16000);
+    const a=await ctx.decodeAudioData(await f.arrayBuffer());
+    const x=new Float32Array(a.length);
+    for(let c=0;c<a.numberOfChannels;c++)a.getChannelData(c).forEach((v,i)=>x[i]+=v/a.numberOfChannels);
+    let choice;
+    if(auto()){
+      status(T("Detecting language…","Mendeteksi bahasa…"));
+      const sp=speechOnly(x).slice(0,20*16000);
+      choice=sp.length>=8000?await detect(sp):null;
+      if(!choice)throw Error(T("language not detected. Pick a model from the list.","bahasa tidak terdeteksi. Pilih model dari daftar."));
+      note=found(choice)+". ";
+    }else note="";
+    const o=await ready(choice);
+    $("player").src=URL.createObjectURL(f);$("player").hidden=false;
+    worker.postMessage({type:"file",x,...o},[x.buffer]);
+  }catch(e){lock(false);status("Could not transcribe: "+e.message)}
+}
+const tap=`registerProcessor("tap",class extends AudioWorkletProcessor{
+constructor(){super();this.r=sampleRate/16000;this.t=0;this.s=0;this.n=0;this.o=[]}
+process([i]){for(const v of i[0]||[]){this.s+=v;this.n++;if(++this.t>=this.r){this.t-=this.r;this.o.push(this.s/this.n);this.s=this.n=0}}
+if(this.o.length>=1600){this.port.postMessage(Float32Array.from(this.o));this.o=[]}return true}})`;
+
+const send=x=>worker.postMessage({type:"audio",x},[x.buffer]);
+// decide at 2 s of speech if sure, else at 5 s; "final" (at Stop) decides on whatever there is
+async function decide(r,final){
+  const all=new Float32Array(r.chunks.reduce((n,c)=>n+c.length,0));
+  let k=0;for(const c of r.chunks){all.set(c,k);k+=c.length}
+  const sp=speechOnly(all),sec=sp.length/16000;
+  if(sec<(final?.5:r.next))return;
+  const c=await detect(sp.slice(0,20*16000));
+  if(!final&&r.next==2&&(!c||c.p<.7)){r.next=5;return}
+  if(!c){r.next=sec+3;return}
+  const o=await ready(c);
+  worker.postMessage({type:"start",...o});
+  r.chunks.forEach(send);r.chunks=[];r.started=true;
+  status(found(c)+". "+(final?"":T("Listening…","Mendengarkan…")));
+}
+function hear(r,x){
+  if(r.started)return send(x);
+  r.chunks.push(x);
+  r.pending||=decide(r).catch(e=>status("Error: "+e.message)).finally(()=>r.pending=null);
+}
+async function finish(r){
+  try{
+    await r.pending;
+    if(!r.started)await decide(r,true);
+    if(r.started)return worker.postMessage({type:"stop"});
+    status(T("No language detected. Speak longer or pick a model.","Bahasa tidak terdeteksi. Bicara lebih lama atau pilih model."));
+  }catch(e){status("Error: "+e.message)}
+  lock(false);
+}
+async function toggle(){
+  if(rec){
+    rec.media.stop();rec.stream.getTracks().forEach(t=>t.stop());rec.ctx.close();const r=rec;rec=null;
+    $("mic").textContent=T("Start recording","Mulai rekam");$("mic").classList.remove("on");$("level").style.width=0;
+    $("mic").disabled=true;status(T("Finishing…","Menyelesaikan…"));finish(r);return;
+  }
+  lock(true);let stream;
+  try{
+    reset();const manual=!auto();
+    const o=manual?await ready():null;
+    if(!manual)await startLid();
+    stream=await navigator.mediaDevices.getUserMedia({audio:true});
+    const ctx=new AudioContext();
+    await ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([tap],{type:"text/javascript"})));
+    const node=new AudioWorkletNode(ctx,"tap");
+    if(manual)worker.postMessage({type:"start",...o});
+    const session={started:manual,chunks:[],next:2,pending:null};
+    node.port.onmessage=({data:x})=>{
+      $("level").style.width=Math.min(100,Math.max(...x)*140)+"%";
+      hear(session,x);
+    };
+    const media=new MediaRecorder(stream),parts=[];
+    media.ondataavailable=e=>parts.push(e.data);
+    media.onstop=()=>{$("player").src=URL.createObjectURL(new Blob(parts,{type:media.mimeType}));$("player").hidden=false};
+    media.start();
+    ctx.createMediaStreamSource(stream).connect(node);
+    rec=Object.assign(session,{stream,ctx,media});
+    $("mic").disabled=false;$("mic").textContent=T("Stop recording","Berhenti");$("mic").classList.add("on");status(T("Listening…","Mendengarkan…"));
+  }catch(e){stream?.getTracks().forEach(t=>t.stop());lock(false);status("Could not start recording: "+e.message)}
+}
+function save(name,text){const a=document.createElement("a");a.href=URL.createObjectURL(new Blob([text]));a.download=name;a.click()}
+const time=t=>new Date(t*1000).toISOString().slice(11,23).replace(".",",");
+function cues(){
+  const all=[];let c=[];
+  const flush=()=>{if(c.length)all.push(c);c=[]};
+  for(const w of words){
+    if(/^\n/.test(w.text)){flush();continue}
+    if(c.length&&(w.start-c.at(-1).end>1||join([...c,w]).length>84||w.end-c[0].start>7))flush();
+    c.push(w);
+    if(/[.?!。？！]$/.test(w.text))flush();
+  }
+  flush();return all;
+}
+const srt=()=>cues().map((c,i)=>`${i+1}\n${time(c[0].start)} --> ${time(c.at(-1).end)}\n${join(c)}\n`).join("\n");
+const esc=t=>t.replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const stamp=t=>time(t).replace(",",".");
+const tag=l=>({"no-Bokmål":"nb","no-Nynorsk":"nn","sr_latn":"sr-Latn","uz-Latin-Russian":"uz-Latn"}[l]||(l.startsWith("ar-")?"ar":l.startsWith("ku-")?"ku":l));
+function ttml(){
+  const body=cues().map((c,i)=>{
+    const text=$("wordt").checked
+      ?c.map((w,j)=>(j&&!w.join?" ":"")+`<span begin="${stamp(w.start)}" end="${stamp(w.end)}">${esc(w.text)}</span>`).join("")
+      :esc(join(c));
+    return `      <p xml:id="c${i+1}" begin="${stamp(c[0].start)}" end="${stamp(c.at(-1).end)}">${text}</p>`;
+  }).join("\n");
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<tt xmlns="http://www.w3.org/ns/ttml" xml:lang="${tag(txLang)}">
+  <body>
+    <div>
+${body}
+    </div>
+  </body>
+</tt>
+`;
+}
+function lrc(){
+  const at=t=>{const c=Math.round(t*100),p=n=>String(n).padStart(2,"0");return `${p(Math.floor(c/6000))}:${p(Math.floor(c/100)%60)}.${p(c%100)}`};
+  return cues().map(c=>`[${at(c[0].start)}]`+c.map((w,j)=>(j&&!w.join?" ":"")+`<${at(w.start)}>${w.text}`).join("")+`<${at(c.at(-1).end)}>`).join("\n")+"\n";
+}
+function json(){
+  const word=w=>({text:w.text,start:+w.start.toFixed(3),end:+w.end.toFixed(3),...(w.join&&{join:true})});
+  return JSON.stringify({language:tag(txLang),lines:cues().map(c=>({start:+c[0].start.toFixed(3),end:+c.at(-1).end.toFixed(3),text:join(c),words:c.map(word)}))},null,2);
+}
+function words_ui(){
+  document.documentElement.lang=ui;
+  document.querySelectorAll("[data-t]").forEach(e=>e.textContent=T(...e.dataset.t.split("|")));
+  $("ui").textContent=T("Bahasa Indonesia","English");
+  $("mic").textContent=rec?T("Stop recording","Berhenti"):T("Start recording","Mulai rekam");
+  $("out").dataset.empty=T("Record, or drop an audio or video file here. Space starts and stops recording.","Rekam, atau jatuhkan file audio atau video di sini. Spasi untuk mulai dan berhenti.");
+  render();
+}
+const pref=(k,v)=>{try{return v===undefined?localStorage[k]:(localStorage[k]=v)}catch{}};
+$("ui").onclick=()=>{ui=T("id","en");pref("ui",ui);words_ui()};
+$("theme").onclick=()=>pref("light",document.documentElement.toggleAttribute("data-light")?"1":"");
+ui=pref("ui")||"en";if(pref("light"))document.documentElement.setAttribute("data-light","");words_ui();
+$("ttml").onclick=()=>save("transcript.ttml",ttml());
+$("clear").onclick=reset;
+$("lrc").onclick=()=>save("transcript.lrc",lrc());
+$("json").onclick=()=>save("transcript.json",json());
+// Follow playback once per screen frame ("timeupdate" only fires about 4 times a second)
+let now=null,frame=0;
+function follow(){
+  const t=$("player").currentTime,list=[...words,...open,...tail];
+  let k=-1;
+  for(let i=0;i<list.length;i++){if(/^\n/.test(list[i].text))continue;if(list[i].start>t+.01)break;k=i}
+  const el=k>=0&&t<list[k].end+.3?$("out").querySelectorAll("span")[k]:null;
+  if(el===now&&(!el||el.classList.contains("now")))return;
+  now?.classList.remove("now");el?.classList.add("now");now=el;
+  if(el){const o=$("out").getBoundingClientRect(),r=el.getBoundingClientRect();if(r.top<o.top||r.bottom>o.bottom)$("out").scrollTop+=r.top-o.top-o.height/3}
+}
+function tick(){follow();frame=requestAnimationFrame(tick)}
+$("player").onplay=()=>{cancelAnimationFrame(frame);tick()};
+$("player").onpause=$("player").onended=()=>{cancelAnimationFrame(frame);follow()};
+$("player").onseeked=follow;
+addEventListener("keydown",e=>{if(e.code=="Space"&&!e.repeat&&e.target==document.body&&!$("mic").disabled){e.preventDefault();toggle()}});
+$("mic").onclick=toggle;
+$("pick").onclick=()=>$("file").click();
+$("file").onchange=e=>{transcribe(e.target.files[0]);e.target.value=""};
+$("copy").onclick=()=>navigator.clipboard.writeText(join(words)).then(()=>status("Text copied."));
+$("txt").onclick=()=>save("transcript.txt",join(words));
+$("srt").onclick=()=>save("transcript.srt",srt());
+addEventListener("dragover",e=>{e.preventDefault();document.body.classList.add("drag")});
+addEventListener("dragleave",()=>document.body.classList.remove("drag"));
+addEventListener("drop",e=>{e.preventDefault();document.body.classList.remove("drag");transcribe(e.dataTransfer.files[0])});
+boot().catch(e=>status(e.message));
+</script></html>
